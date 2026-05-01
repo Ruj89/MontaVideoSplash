@@ -119,6 +119,7 @@ def ffprobe(path):
         ffprobe_bin(),
         "-v", "error",
         "-print_format", "json",
+        "-show_format",
         "-show_streams",
         str(path),
     ]
@@ -141,12 +142,23 @@ def get_video_info(path):
     if not fps or fps == "0/0":
         fps = video.get("r_frame_rate", "30/1")
 
+    duration = None
+
+    if data.get("format", {}).get("duration"):
+        duration = float(data["format"]["duration"])
+    elif video.get("duration"):
+        duration = float(video["duration"])
+
+    if duration is None or duration <= 0:
+        raise RuntimeError(f"Durata non rilevabile per: {path}")
+
     return {
         "width": int(video["width"]),
         "height": int(video["height"]),
         "codec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt", "yuv420p"),
         "fps": fps,
+        "duration": duration,
         "has_audio": audio is not None,
         "audio_codec": audio.get("codec_name") if audio else None,
         "audio_rate": int(audio.get("sample_rate", 48000)) if audio else 48000,
@@ -628,7 +640,97 @@ def remux_to_ts(src, dst, info, log):
     run(cmd, log)
 
 
-def concat_copy(files, output, log, info):
+def seconds_to_ms(value):
+    return max(0, int(round(float(value) * 1000)))
+
+
+def escape_ffmetadata_value(value):
+    return str(value).replace("\\", "\\\\").replace("=", "\\=").replace(";", "\\;").replace("#", "\\#").replace("\n", " ")
+
+
+def build_chapters(video_infos, splash_duration):
+    chapters = []
+    current_ms = 0
+    splash_ms = seconds_to_ms(splash_duration)
+
+    chapters.append({
+        "title": "Intro",
+        "start": current_ms,
+        "end": current_ms + splash_ms,
+    })
+
+    current_ms += splash_ms
+
+    for index, info in enumerate(video_infos, start=1):
+        part_start = current_ms
+        current_ms += splash_ms
+        current_ms += seconds_to_ms(info["duration"])
+
+        chapters.append({
+            "title": f"Parte {index}",
+            "start": part_start,
+            "end": current_ms,
+        })
+
+    return chapters
+
+
+def write_chapters_metadata(chapters, metadata_file):
+    with Path(metadata_file).open("w", encoding="utf-8", newline="\n") as f:
+        f.write(";FFMETADATA1\n")
+
+        for chapter in chapters:
+            start = int(chapter["start"])
+            end = int(chapter["end"])
+
+            if end <= start:
+                end = start + 1
+
+            f.write("\n[CHAPTER]\n")
+            f.write("TIMEBASE=1/1000\n")
+            f.write(f"START={start}\n")
+            f.write(f"END={end}\n")
+            f.write(f"title={escape_ffmetadata_value(chapter['title'])}\n")
+
+
+def apply_chapters_to_output(output, chapters, log):
+    output = Path(output).resolve()
+
+    if not chapters:
+        return
+
+    mp4_like = output.suffix.lower() in {".mp4", ".m4v", ".mov"}
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        metadata_file = tmp / "chapters.ffmetadata"
+        temp_output = tmp / output.name
+
+        write_chapters_metadata(chapters, metadata_file)
+
+        log("Aggiungo i capitoli al file finale...")
+
+        cmd = [
+            ffmpeg_bin(),
+            "-y",
+            "-i", str(output),
+            "-i", str(metadata_file),
+            "-map", "0",
+            "-map_metadata", "1",
+            "-map_chapters", "1",
+            "-c", "copy",
+        ]
+
+        if mp4_like:
+            cmd += ["-movflags", "+faststart"]
+
+        cmd += [str(temp_output)]
+
+        run(cmd, log)
+        shutil.move(str(temp_output), str(output))
+
+
+def concat_copy(files, output, log, info, chapters=None):
     output = Path(output).resolve()
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -671,6 +773,8 @@ def concat_copy(files, output, log, info):
 
         run(cmd, log)
 
+    apply_chapters_to_output(output, chapters, log)
+
 
 # -----------------------------
 # Logica principale
@@ -699,6 +803,7 @@ def build_video(videos, title_text, meta_text, output, duration, log):
     log("Analisi dei video...")
 
     first_info = get_video_info(videos[0])
+    video_infos = [first_info]
 
     for v in videos[1:]:
         info = get_video_info(v)
@@ -714,6 +819,8 @@ def build_video(videos, title_text, meta_text, output, duration, log):
 
         if info["has_audio"] and info["audio_codec"] != first_info["audio_codec"]:
             raise RuntimeError(f"Codec audio diverso: {v}")
+
+        video_infos.append(info)
 
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -758,8 +865,10 @@ def build_video(videos, title_text, meta_text, output, duration, log):
             sequence.append(splash_videos[f"parte_{i}"])
             sequence.append(video)
 
+        chapters = build_chapters(video_infos, duration)
+
         log("Concatenazione finale senza ricodificare i video originali...")
-        concat_copy(sequence, output, log, first_info)
+        concat_copy(sequence, output, log, first_info, chapters=chapters)
 
     log(f"\nFatto: {output}")
 
